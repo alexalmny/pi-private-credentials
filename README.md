@@ -39,3 +39,9 @@ The receiving tool gets plaintext and performs its normal action. This extension
 The vault is stored under the active Pi agent directory in `private-credentials/vault.json`. Updates retain existing encrypted vault data; entries from older workflows must be saved under names to use them as references. Nothing is silently converted or deleted.
 
 Run `npm test` for the unit suite, or `node --experimental-strip-types test/reference-live.mjs` to exercise the Pi tool pipeline with a synthetic credential and mock provider. No external service or accounts are needed.
+
+## Releasing
+
+Update the version in `package.json` and `package-lock.json`, update `CHANGELOG.md`, and merge to `main`. Push a matching stable version tag (`vX.Y.Z`) from `main`. [The release workflow](.github/workflows/release.yml) runs CI on Windows and Linux, publishes to npm, then creates the GitHub Release. Ordinary branch pushes do not publish.
+
+The npm package must trust GitHub Actions for `alexalmny/pi-private-credentials` and the workflow filename `release.yml`, with permission to publish. The workflow uses OIDC; no npm token is stored in GitHub. If npm publishes but the GitHub Release step fails, rerun only the failed job.
