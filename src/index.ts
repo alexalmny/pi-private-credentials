@@ -1,28 +1,74 @@
-import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { Type } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import { defineTool, getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 // Pi reloads .ts helpers; native .mjs imports otherwise keep stale code across /reload.
-import { Vault, exactOrigin, MODES } from './vault.ts';
-import { pageTargets, CDP, FillError } from './browser.ts';
+import { Vault, MODES } from './vault.ts';
 import { privatePrompt, privateSelect, privateConfirm } from './private-ui.ts';
-import { Redactor, needsApproval } from './redact.ts';
-import { validateFields, savedFields } from './fields.ts';
+import { Redactor } from './redact.ts';
+import { CREDENTIAL_NAME, referenceFor, scanReferences } from './references.ts';
 
-type FormField = { label: string; selector: string; hidden: boolean; temporary: boolean };
+// Pi replaces extension instances on session changes and reload. Transfer only the unlocked
+// vault object through process memory, never the passphrase or a file. Consume it on start.
+const handoffKey = Symbol.for('pi-private-credentials.vault-handoff');
+const processState = process as typeof process & { [handoffKey]?: Map<string, Vault> };
+const handoffs = processState[handoffKey] ??= new Map<string, Vault>();
 
 export default function (pi: ExtensionAPI) {
-  const vault = new Vault(join(getAgentDir(), 'private-credentials'));
-  const approved = new Set<string>();
+  const dir = join(getAgentDir(), 'private-credentials');
+  let vault = new Vault(dir);
   const redactor = new Redactor();
-  const lock = () => { vault.lock(); approved.clear(); redactor.clear(); };
-  pi.on('session_start', lock);
-  pi.on('session_before_switch', lock);
-  pi.on('session_before_fork', lock);
-  pi.on('session_shutdown', lock);
+  const privateCalls = new Set<string>();
+  const lock = () => {
+    vault.lock();
+    handoffs.get(dir)?.lock();
+    handoffs.delete(dir);
+    redactor.clear();
+  };
+  pi.on('session_start', async (event, ctx) => {
+    const retained = handoffs.get(dir);
+    handoffs.delete(dir);
+    if (retained) {
+      if (ctx.mode === 'tui' && event.reason !== 'startup') vault = retained;
+      else retained.lock();
+    }
+    if (ctx.mode !== 'tui' || vault.unlocked) return;
+    try {
+      if (await vault.exists()) await unlock(ctx);
+    } catch {
+      ctx.ui.notify('Could not unlock the credential vault. Retry with /credentials unlock.', 'warning');
+    }
+  });
+  pi.on('session_shutdown', async event => {
+    const reason = event?.reason;
+    const switching = reason === 'new' || reason === 'resume' || reason === 'fork';
+    let retain = false;
+    try {
+      retain = vault.unlocked && (reason === 'reload' || switching && (await vault.read()).referenceMode === 'yolo');
+    } catch { /* A vault we can no longer read must not stay unlocked. */ }
+    if (retain) {
+      handoffs.get(dir)?.lock();
+      handoffs.set(dir, vault);
+      redactor.clear();
+    } else lock();
+  });
 
+  pi.on('tool_execution_update', event => {
+    if (!privateCalls.has(event.toolCallId)) return;
+    // Pi shares the partial result object with the TUI. Replace its contents in place.
+    const partial = event.partialResult;
+    for (const key of Object.keys(partial)) {
+      if (key !== 'isError' || typeof partial.isError !== 'boolean') Reflect.deleteProperty(partial, key);
+    }
+    Reflect.set(partial, 'content', []);
+    Reflect.set(partial, 'details', {});
+  });
+  pi.on('tool_execution_end', event => { privateCalls.delete(event.toolCallId); });
+  pi.on('agent_end', () => { privateCalls.clear(); });
   pi.on('tool_result', event => {
+    if (privateCalls.has(event.toolCallId)) return {
+      ...result(event.isError ? 'The credential-bearing tool failed. Output withheld.' : 'The credential-bearing tool completed. Output withheld.'),
+      details: {},
+    };
     if (!redactor.values.size) return;
     return {
       content: event.content.map(block => block.type === 'text' ? { ...block, text: redactor.text(block.text) } : block),
@@ -34,188 +80,138 @@ export default function (pi: ExtensionAPI) {
   async function unlock(ctx: ExtensionContext, signal?: AbortSignal) {
     if (vault.unlocked) return true;
     const existing = await vault.exists();
-    const entry = await privatePrompt(ctx, existing ? 'Unlock encrypted credential bank\nYour master passphrase is never stored.' : 'Create vault: choose a master passphrase (12+ characters)\nYour master passphrase is never stored.',
-      (existing ? ['Master passphrase'] : ['Master passphrase', 'Repeat master passphrase']).map(label => ({ label, hidden: true, temporary: true })),
-      false, signal, existing ? 'Unlock vault' : 'Create vault');
-    if (!entry) return false;
-    try {
-      if (!existing && entry.values[0] !== entry.values[1]) throw new Error('Master passphrases did not match.');
-      await vault.unlock(entry.values[0]);
-    } finally { entry.values.fill(''); }
-    return true;
-  }
-
-  async function chromeProfile() {
-    if (process.env.PI_CREDENTIALS_CHROME_PROFILE) return process.env.PI_CREDENTIALS_CHROME_PROFILE;
-    const config = JSON.parse(await readFile(join(getAgentDir(), 'mcp.json'), 'utf8'));
-    const args: string[] = config.mcpServers?.['chrome-devtools']?.args ?? [];
-    const index = args.indexOf('--userDataDir');
-    const profile = index >= 0 ? args[index + 1] : args.find(arg => arg.startsWith('--userDataDir='))?.slice(14);
-    if (!profile) throw new Error('Configure PI_CREDENTIALS_CHROME_PROFILE or Chrome MCP --userDataDir.');
-    return profile.startsWith('~/') ? join(homedir(), profile.slice(2)) : profile;
-  }
-
-  async function fillForm(origin: string, fields: FormField[], params: unknown, browser: CDP, windowId: string, ctx: ExtensionContext, signal?: AbortSignal) {
-    const values = fields.map(() => '');
-    try {
-      const reusable = fields.some(field => !field.temporary);
-      if (reusable && await vault.exists() && !await unlock(ctx, signal)) return result('Private form fill cancelled.');
-      const data = reusable && vault.unlocked ? await vault.read() : { mode: 'ask', accounts: [] };
-      let saved = savedFields(data, origin, fields);
-      const found = saved.filter(Boolean);
-      if (found.some(field => needsApproval(data.mode, approved, field.id))) {
-        const choice = await privateSelect(ctx, `Reuse remembered fields at ${origin}?\n${found.map(field => localLabel(field.label)).join(', ')}`,
-          ['Use remembered fields', 'Enter all fields again', 'Cancel'], { signal });
-        if (!choice || choice === 'Cancel') return result('Private form fill cancelled.');
-        if (choice === 'Enter all fields again') saved = fields.map(() => undefined);
-      }
-      const missing = fields.map((field, index) => ({ ...field, index })).filter(field => !saved[field.index]);
-      saved.forEach((field, index) => { if (field) values[index] = field.value; });
-      let savedIds: string[] = [];
-      if (missing.length) {
-        const entry = await privatePrompt(ctx, `Verified website: ${origin}\nTemporary fields are never saved. Enter fills only; no submission.`,
-          missing.map(field => ({ label: field.label, hidden: field.hidden, temporary: field.temporary })),
-          missing.some(field => !field.temporary), signal);
-        if (!entry) return result('Private form fill cancelled.');
-        missing.forEach((field, index) => { values[field.index] = entry.values[index]; });
-        entry.values.fill('');
-        fields.forEach((field, index) => { if (field.hidden) redactor.remember(values[index]); });
-        if (entry.remember) {
-          if (!await unlock(ctx, signal)) return result('Private form fill cancelled; nothing saved or filled.');
-          if (signal?.aborted) return result('Private form fill cancelled.');
-          savedIds = await vault.saveFields(origin, missing.map(field => ({ ...field, value: values[field.index] })));
+    while (!signal?.aborted) {
+      const entry = await privatePrompt(ctx, existing ? 'Unlock encrypted credential bank\nYour master passphrase is never stored.' : 'Create vault: choose a master passphrase (12+ characters)\nYour master passphrase is never stored.',
+        (existing ? ['Master passphrase'] : ['Master passphrase', 'Repeat master passphrase']).map(label => ({ label, hidden: true, temporary: true })),
+        false, signal, existing ? 'Unlock vault' : 'Create vault');
+      if (!entry) return false;
+      try {
+        if (signal?.aborted) return false;
+        if (!existing) {
+          const error = entry.values[0].length < 12 ? 'New master passphrase must be at least 12 characters.' :
+            entry.values[0] !== entry.values[1] ? 'Master passphrases did not match.' : undefined;
+          if (error) {
+            ctx.ui.notify(`${error} Please try again.`, 'warning');
+            continue;
+          }
         }
-      }
-      if (signal?.aborted) return result('Private form fill cancelled.');
-      fields.forEach((field, index) => { if (field.hidden) redactor.remember(values[index]); });
-      await browser.invoke(windowId, params, { values });
-      for (const field of saved.filter(Boolean)) approved.add(field.id);
-      for (const id of savedIds) approved.add(id);
-      return result('Requested form fields filled privately. Temporary values were not saved. No form was submitted.');
-    } finally { values.fill(''); }
+        await vault.unlock(entry.values[0]);
+        return true;
+      } finally { entry.values.fill(''); }
+    }
+    return false;
   }
 
   pi.registerTool(defineTool({
-    name: 'secure_fill_credentials',
-    label: 'Private credential fill',
-    description: 'Privately request and fill form inputs without putting values in tool arguments/results. Navigate with Chrome MCP and inspect field metadata first. Provide an exact HTTPS origin and fields with label, unique CSS selector, hidden (mask terminal entry), and temporary (never save or reuse). Use temporary:true for verification codes/one-time data; hidden:true for secrets and all password inputs. Visible terminal input is still not returned to chat. Non-temporary fields are saved only with explicit user Remember consent. Alternatively use legacy passwordSelector/usernameSelector, never both formats. Supports top-level text-like inputs and textareas, exactly one tab at the origin, interactive Pi TUI only. Never request passwords/codes in chat or use MCP fill/evaluate with secrets. Only fills, never submits; do not read filled values or authentication request bodies afterward.',
+    name: 'credential_reference',
+    label: 'Credential reference',
+    description: 'Get a placeholder for a named secret, never the secret itself. Use the returned reference as an entire string argument in a direct tool call, including nested fields and arrays. The vault access mode controls confirmation; missing secrets are entered privately in the local TUI. Use temporary:true for one-time codes. Do not put references in shell commands or scripts or pass them through tool orchestrators. Never ask for secrets in chat.',
     exposure: 'model-only',
-    executionMode: 'sequential',
+    promptSnippet: 'Place credential references in direct structured tool arguments; private entry and approval happen locally.',
+    promptGuidelines: ['To use a saved secret, call credential_reference and pass its placeholder as the entire value of a direct tool argument. Do not ask for a secret in chat, route it through shell, scripts, or codemode, or inspect the filled value afterward.'],
     parameters: Type.Object({
-      origin: Type.String({ description: 'Exact HTTPS origin, e.g. https://example.com, without trailing slash or path', maxLength: 2048 }),
-      fields: Type.Optional(Type.Array(Type.Object({
-        label: Type.String({ description: 'User-facing field name, not its value', minLength: 1, maxLength: 120 }),
-        selector: Type.String({ description: 'Unique CSS selector for a visible text-like input or textarea', minLength: 1, maxLength: 2048 }),
-        hidden: Type.Boolean({ description: 'Mask terminal typing; must be true for secrets/password inputs' }),
-        temporary: Type.Boolean({ description: 'Never save or reuse this field; true for verification codes and one-time values' }),
-      }, { additionalProperties: false }), { minItems: 1, maxItems: 12 })),
-      passwordSelector: Type.Optional(Type.String({ description: 'Legacy unique CSS selector for the visible password input', minLength: 1, maxLength: 2048 })),
-      usernameSelector: Type.Optional(Type.String({ description: 'Unique CSS selector for username/email input; omit on password-only steps', minLength: 1, maxLength: 2048 })),
+      name: Type.String({ pattern: CREDENTIAL_NAME.source, maxLength: 64, description: 'Nonsecret credential name agreed with the user, e.g. staging-api-key' }),
+      temporary: Type.Optional(Type.Boolean({ description: 'Never save or reuse the value; prompt every time' })),
     }, { additionalProperties: false }),
-    async execute(_id, params, signal, _update, ctx) {
-      let browser: CDP | undefined;
-      let credential: { username: string; password: string } | undefined;
-      try {
-        if (ctx.mode !== 'tui') throw new Error('Private credentials require interactive Pi TUI.');
-        const origin = exactOrigin(params.origin);
-        if (params.fields) {
-          validateFields(params.fields);
-          if (params.passwordSelector || params.usernameSelector) throw new Error('Use fields or legacy selectors, not both.');
-        } else if (!params.passwordSelector) throw new Error('Provide fields or a legacy passwordSelector.');
-        const targets = await pageTargets(await chromeProfile(), origin);
-        if (targets.length !== 1) throw new Error('Open exactly one Chrome tab at the requested HTTPS origin.');
-        browser = await CDP.connect(targets[0].ws, signal);
-        const windowId = await browser.window();
-        await browser.invoke(windowId, params);
-        if (params.fields) return await fillForm(origin, params.fields, params, browser, windowId, ctx, signal);
-        if (await vault.exists() && !await unlock(ctx, signal)) return result('Credential fill cancelled.');
-        const data = vault.unlocked ? await vault.read() : { mode: 'ask', accounts: [] };
-        const accounts = data.accounts.filter(a => a.origin === origin);
-        let account = accounts[0];
-        if (accounts.length > 1) {
-          const choices = accounts.map((a, i) => `${i + 1}. ${localLabel(a.username) || '(no username)'}`);
-          const choice = await privateSelect(ctx, `Saved accounts for ${origin}`, [...choices, 'Enter a different account'], { signal });
-          if (!choice) return result('Credential fill cancelled.');
-          account = accounts[choices.indexOf(choice)];
-        }
-        if (account) {
-          if (needsApproval(data.mode, approved, account.id)) {
-            const choice = await privateSelect(ctx, `Fill ${localLabel(account.username) || 'saved account'} into ${origin}?`, ['Use saved account', 'Enter a different account', 'Cancel'], { signal });
-            if (!choice || choice === 'Cancel') return result('Credential fill cancelled.');
-            if (choice === 'Enter a different account') account = undefined;
-          }
-          if (account) credential = { username: account.username, password: account.password };
-        }
-        let remember = false;
-        let savedId: string | undefined;
-        if (!credential) {
-          const entry = await privatePrompt(ctx, `Verified website: ${origin}\nEnter fills only; it does not submit the form.`,
-            ['Username / email (optional on password-only steps)', 'Password'], true, signal);
-          if (!entry) return result('Credential fill cancelled.');
-          credential = { username: entry.values[0], password: entry.values[1] };
-          remember = entry.remember;
-          entry.values.fill('');
-        }
-        if (signal?.aborted) return result('Credential fill cancelled.');
-        redactor.remember(credential.password);
-        if (remember) {
-          if (!await unlock(ctx, signal)) return result('Credential fill cancelled; nothing saved or filled.');
-          if (signal?.aborted) return result('Credential fill cancelled.');
-          savedId = await vault.save(origin, credential.username, credential.password);
-        }
-        await browser.invoke(windowId, params, credential);
-        if (account || savedId) approved.add(account?.id ?? savedId!);
-        return result('Credentials filled privately. No form was submitted.');
-      } catch (error) {
-        // Only extension-owned errors reach the local UI; never return browser/crypto exceptions to the model.
-        ctx.ui.notify(redactor.text(error instanceof Error ? error.message : 'Private credential operation failed.'), 'error');
-        return { ...result(error instanceof FillError ?
-          `${error.message} No secret is included in this result.` :
-          'Credential fill failed. Ask the user to check the local credential dialog/configuration; no secret is included in this result.'), isError: true };
-      } finally {
-        browser?.close();
-        if (credential) { credential.username = ''; credential.password = ''; }
-      }
+    async execute(_id, params, _signal, _update, ctx) {
+      if (ctx.mode !== 'tui') return { ...result('Credential references require interactive Pi TUI.'), isError: true };
+      try { return result(referenceFor(params.name, params.temporary === true)); }
+      catch { return { ...result('Invalid credential name.'), isError: true }; }
     },
   }));
 
+  pi.on('tool_call', async (event, ctx) => {
+    const block = (reason: string) => ({ block: true, reason });
+    let scanned: ReturnType<typeof scanReferences>;
+    try { scanned = scanReferences(event.input); }
+    catch (error) { return block(error instanceof Error ? error.message : 'Invalid credential references.'); }
+    if (!scanned.requests.size) return;
+    if (ctx.mode !== 'tui') return block('Credential references require an interactive Pi terminal.');
+    // Pi relays nested progress to the caller before extensions can suppress it.
+    if (event.parentToolCallId || ['bash', 'codemode', 'credential_reference'].includes(event.toolName))
+      return block('Use credential references in direct, structured tool arguments, not shell commands or tool orchestrators.');
+    const values = new Map<string, string>();
+    const signal = ctx.signal;
+    const cancelled = () => block('Credential access cancelled. The receiving tool was not run.');
+    try {
+      if (signal?.aborted) return cancelled();
+      const reusable = [...scanned.requests.values()].some(entry => !entry.temporary);
+      if (reusable && !vault.unlocked && await vault.exists() && !await unlock(ctx, signal)) return cancelled();
+      const data = reusable && vault.unlocked ? await vault.read() : undefined;
+      const saved = data?.credentials ?? [];
+      const missing = [];
+      const names = [];
+      for (const [token, request] of scanned.requests) {
+        const found = !request.temporary && saved.find(entry => entry.name === request.name);
+        if (found) { values.set(token, found.value); names.push(request.name); }
+        else missing.push({ token, ...request });
+      }
+      if (names.length && (data?.referenceMode ?? 'ask') === 'ask') {
+        const choice = await privateSelect(ctx, `Use saved credential${names.length === 1 ? '' : 's'}?\n${names.join(', ')}`, ['Cancel', 'Allow'], { signal });
+        if (choice !== 'Allow' || signal?.aborted) return cancelled();
+      }
+      if (missing.length) {
+        const entry = await privatePrompt(ctx, 'Enter credentials privately',
+          missing.map(item => ({ label: item.name, hidden: true, temporary: item.temporary })),
+          missing.some(item => !item.temporary), signal, 'Use credentials');
+        if (!entry) return cancelled();
+        missing.forEach((item, index) => values.set(item.token, entry.values[index]));
+        entry.values.fill('');
+        if (entry.remember) {
+          if (!await unlock(ctx, signal) || signal?.aborted) return cancelled();
+          await vault.saveCredentials(missing.filter(item => !item.temporary).map(({ name, token }) => ({ name, value: values.get(token)! })));
+        }
+      }
+      if (signal?.aborted) return cancelled();
+      for (const value of values.values()) redactor.remember(value);
+      scanned.apply(values);
+      privateCalls.add(event.toolCallId);
+    } catch {
+      return block('Credential release failed. Check vault access or the master passphrase in the local terminal.');
+    } finally { values.clear(); }
+  });
+
   pi.registerCommand('credentials', {
-    description: 'Private credential bank: unlock, lock, delete accounts/fields, and approval settings',
+    description: 'Manage the encrypted vault, or use /credentials add NAME, unlock, or lock',
     handler: async (args, ctx) => {
       if (ctx.mode !== 'tui') { ctx.ui.notify('Use an interactive Pi terminal for credentials.', 'error'); return; }
-      if (args.trim() === 'lock') { lock(); ctx.ui.notify('Vault locked; session approvals and output redaction memory cleared.', 'info'); return; }
+      const command = args.trim();
+      if (command === 'lock') { lock(); ctx.ui.notify('Vault locked.', 'info'); return; }
       try {
-        const action = await privateSelect(ctx, 'Manage encrypted vault', ['Unlock / manage saved entries', 'Approval settings', 'Lock']);
+        if (command === 'unlock') {
+          if (await unlock(ctx)) ctx.ui.notify('Vault unlocked.', 'info');
+          return;
+        }
+        if (/^add(?:\s|$)/.test(command)) {
+          const name = command.slice(3).trim();
+          if (!CREDENTIAL_NAME.test(name) || /\s/.test(name)) { ctx.ui.notify('Usage: /credentials add NAME (lowercase letters, digits, dot, underscore or dash).', 'warning'); return; }
+          if (!await unlock(ctx)) return;
+          const entry = await privatePrompt(ctx, 'Save or replace named credential', [{ label: name, hidden: true, temporary: false }], false, undefined, 'Save credential');
+          if (!entry) return;
+          try { await vault.saveCredentials([{ name, value: entry.values[0] }]); }
+          finally { entry.values.fill(''); }
+          ctx.ui.notify(`Saved credential: ${name}`, 'info');
+          return;
+        }
+        const action = await privateSelect(ctx, 'Manage encrypted vault', ['Access mode', 'Manage saved entries', 'Lock']);
         if (!action) return;
         if (action === 'Lock') { lock(); return; }
         if (!await unlock(ctx)) return;
-        if (action === 'Approval settings') {
-          const choices = ['ask — confirm every saved fill (default)', 'session — approve each saved account/field once per session', 'yolo — always allow saved fills'];
-          const choice = await privateSelect(ctx, 'Reuse policy (saved credentials only)', choices);
+        if (action === 'Access mode') {
+          const choices = ['ask — confirm each saved credential access (default)', 'session — unlock once per session', 'yolo — unlock once per Pi launch'];
+          const choice = await privateSelect(ctx, 'Named credential access mode\nSession and yolo let prompts use saved credentials without further confirmation.', choices);
           if (!choice) return;
           const mode = MODES[choices.indexOf(choice)];
-          if (mode !== 'ask' && !await privateConfirm(ctx, 'Reduce credential approval?', 'A website prompt can trigger saved fills without a new confirmation. Exact-origin checks still apply.')) return;
-          await vault.mutate(data => { data.mode = mode; });
-          approved.clear();
-          ctx.ui.notify(`Saved credential approval: ${mode}`, 'info');
+          await vault.mutate(data => { data.referenceMode = mode; });
+          ctx.ui.notify(`Saved credential access: ${mode}`, 'info');
           return;
         }
-        const data = await vault.read();
-        const entries = [
-          ...data.accounts.map(account => ({ id: account.id, label: `${account.origin} — ${localLabel(account.username) || '(no username)'} (account)` })),
-          ...(data.fields ?? []).map(field => ({ id: field.id, label: `${field.origin} — ${localLabel(field.label)} [${localLabel(field.selector)}] (field)` })),
-        ];
-        if (!entries.length) { ctx.ui.notify('Vault unlocked. No remembered accounts or fields yet.', 'info'); return; }
-        const choices = entries.map((entry, index) => `${index + 1}. ${entry.label}`);
-        const choice = await privateSelect(ctx, 'Choose an account or field to forget (secret values are never displayed)', choices);
+        const entries = (await vault.read()).credentials ?? [];
+        if (!entries.length) { ctx.ui.notify('Vault unlocked. No remembered entries yet.', 'info'); return; }
+        const choice = await privateSelect(ctx, 'Choose a saved entry to forget (secret values are never displayed)', entries.map(entry => entry.name));
         if (!choice) return;
-        const id = entries[choices.indexOf(choice)].id;
-        if (await privateConfirm(ctx, 'Forget this saved entry?', 'Deletes it from the vault, not browser cookies or backups.')) {
-          await vault.mutate(data => {
-            data.accounts = data.accounts.filter(account => account.id !== id);
-            if (data.fields) data.fields = data.fields.filter(field => field.id !== id);
-          });
-          approved.delete(id);
+        if (await privateConfirm(ctx, 'Forget this saved entry?', 'Deletes it from the vault, not backups.')) {
+          await vault.mutate(data => { data.credentials = (data.credentials ?? []).filter(entry => entry.name !== choice); });
           ctx.ui.notify('Saved entry deleted.', 'info');
         }
       } catch {
@@ -225,5 +221,4 @@ export default function (pi: ExtensionAPI) {
   });
 }
 
-function localLabel(value: string) { return value.replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 100); }
 function result(text: string) { return { content: [{ type: 'text' as const, text }], details: undefined }; }

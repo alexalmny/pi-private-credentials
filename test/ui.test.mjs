@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MaskedInput, PrivateDialog } from '../src/private-ui.ts';
-import { Redactor, needsApproval } from '../src/redact.ts';
+import { Redactor } from '../src/redact.ts';
 import { visibleWidth } from '@earendil-works/pi-tui';
 const tui = { requestRender() {} };
 const theme = { fg(_color, text) { return text; }, bg(_color, text) { return text; }, bold(text) { return text; } };
@@ -77,15 +77,6 @@ test('many-field dialogs keep the focused field visible; visible Unicode input f
   dialog.handleInput('Visible🔑Unicode');
   for (const width of [1, 2, 5, 60]) assert.ok(dialog.render(width).every(line => visibleWidth(line) <= width));
   dialog.dispose(); assert.ok(dialog.inputs.every(input => !input.value));
-});
-
-test('saved-only approval modes and fail-closed invalid mode', () => {
-  const approved = new Set(['a']);
-  assert.equal(needsApproval('ask', approved, 'a'), true);
-  assert.equal(needsApproval('session', approved, 'a'), false);
-  assert.equal(needsApproval('session', approved, 'b'), true);
-  assert.equal(needsApproval('yolo', approved, 'b'), false);
-  assert.equal(needsApproval('invalid', approved, 'a'), true);
 });
 
 test('best-effort filter redacts text, JSON, URL encodings and structured details', () => {

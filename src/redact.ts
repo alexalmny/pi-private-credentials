@@ -19,7 +19,3 @@ export class Redactor {
     return value;
   }
 }
-
-export function needsApproval(mode, approved, id) {
-  return mode === 'ask' || (mode === 'session' && !approved.has(id)) || !['ask', 'session', 'yolo'].includes(mode);
-}

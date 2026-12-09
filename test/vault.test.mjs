@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, stat, chmod, rm, mkdir, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Vault, exactOrigin } from '../src/vault.ts';
+import { Vault } from '../src/vault.ts';
 import { windowsPrivate } from '../src/permissions.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -23,12 +23,12 @@ async function fixture(t) {
 }
 const master = 'test-only long master passphrase';
 
-test('encrypted roundtrip; plaintext and usernames are absent; restrictive permissions', async t => {
+test('encrypted roundtrip; plaintext and names are absent; restrictive permissions', async t => {
   const vault = await fixture(t);
   await vault.unlock(master);
-  await vault.save('https://example.com', 'private-user', 'test-password');
+  await vault.saveCredentials([{ name: 'private-user', value: 'test-password' }]);
   const text = await readFile(vault.file, 'utf8');
-  for (const secret of ['private-user', 'test-password', master, 'example.com']) assert.ok(!text.includes(secret));
+  for (const secret of ['private-user', 'test-password', master]) assert.ok(!text.includes(secret));
   if (windows) {
     await windowsPrivate(vault.dir);
     await windowsPrivate(vault.file);
@@ -39,10 +39,33 @@ test('encrypted roundtrip; plaintext and usernames are absent; restrictive permi
   vault.lock();
   await assert.rejects(vault.read(), /locked/);
   await vault.unlock(master);
-  assert.equal((await vault.read()).accounts[0].password, 'test-password');
-  await vault.save('https://example.com', 'private-user', 'replacement');
-  assert.equal((await vault.read()).accounts.length, 1);
-  assert.equal((await vault.read()).accounts[0].password, 'replacement');
+  assert.equal((await vault.read()).credentials[0].value, 'test-password');
+  await vault.saveCredentials([{ name: 'private-user', value: 'replacement' }]);
+  assert.equal((await vault.read()).credentials.length, 1);
+  assert.equal((await vault.read()).credentials[0].value, 'replacement');
+});
+
+test('named credentials share the existing encrypted vault and replace by name', async t => {
+  const vault = await fixture(t);
+  await vault.unlock(master);
+  // An older writer may have stored extra authenticated properties. Do not lose or apply them.
+  const extra = { mode: 'yolo', saved: [{ value: 'older-value' }] };
+  await vault.mutate(data => Object.assign(data, extra));
+  assert.equal((await vault.read()).referenceMode, undefined);
+  await vault.mutate(data => { data.referenceMode = 'yolo'; });
+  await assert.rejects(vault.mutate(data => { data.referenceMode = 'invalid'; }), /Invalid vault data/);
+  await vault.saveCredentials([{ name: 'synthetic-key', value: 'synthetic-first-value' }]);
+  await vault.saveCredentials([{ name: 'synthetic-key', value: 'synthetic-replacement-value' }]);
+  await assert.rejects(vault.saveCredentials([{ name: '../invalid', value: 'not-written' }]), /Invalid credential name/);
+  const text = await readFile(vault.file, 'utf8');
+  for (const secret of ['synthetic-key', 'synthetic-first-value', 'synthetic-replacement-value']) assert.ok(!text.includes(secret));
+  vault.lock();
+  await vault.unlock(master);
+  const data = await vault.read();
+  assert.deepEqual(data.credentials, [{ name: 'synthetic-key', value: 'synthetic-replacement-value' }]);
+  assert.deepEqual(data.saved, extra.saved);
+  assert.equal(data.referenceMode, 'yolo');
+  assert.equal(data.mode, extra.mode);
 });
 
 test('Windows ACL checks ignore incompatible modules exported by a parent shell', { skip: !windows }, async t => {
@@ -56,8 +79,8 @@ test('Windows ACL checks ignore incompatible modules exported by a parent shell'
   try {
     process.env.PSModulePath = modules;
     await vault.unlock(master);
-    await vault.save('https://example.com', 'user', 'synthetic-secret');
-    assert.equal((await vault.read()).accounts[0].password, 'synthetic-secret');
+    await vault.saveCredentials([{ name: 'user', value: 'synthetic-secret' }]);
+    assert.equal((await vault.read()).credentials[0].value, 'synthetic-secret');
   } finally {
     if (original === undefined) delete process.env.PSModulePath;
     else process.env.PSModulePath = original;
@@ -77,8 +100,8 @@ test('private directories support literal Unicode paths and refuse directory lin
   const vault = await fixture(t);
   const literal = new Vault(join(vault.dir, "café ' $literal [vault]"));
   await literal.unlock(master);
-  await literal.save('https://example.com', 'user', 'synthetic-secret');
-  assert.equal((await literal.read()).accounts[0].password, 'synthetic-secret');
+  await literal.saveCredentials([{ name: 'user', value: 'synthetic-secret' }]);
+  assert.equal((await literal.read()).credentials[0].value, 'synthetic-secret');
   const link = join(vault.dir, 'linked-vault');
   await symlink(literal.dir, link, windows ? 'junction' : 'dir');
   await assert.rejects(new Vault(link).unlock(master), /link/);
@@ -87,7 +110,7 @@ test('private directories support literal Unicode paths and refuse directory lin
 test('wrong passphrase and authenticated ciphertext tampering fail without overwriting', async t => {
   const vault = await fixture(t);
   await vault.unlock(master);
-  await vault.save('https://example.com', 'user', 'secret');
+  await vault.saveCredentials([{ name: 'user', value: 'secret' }]);
   const original = await readFile(vault.file, 'utf8');
   await assert.rejects(vault.unlock('wrong password'), /Wrong master/);
   assert.equal(await readFile(vault.file, 'utf8'), original);
@@ -101,25 +124,25 @@ test('fresh salt/nonces, strong master requirement, persistent approval setting'
   const vault = await fixture(t);
   await assert.rejects(vault.unlock('short'), /12 characters/);
   await vault.unlock(master);
-  await vault.mutate(data => { data.mode = 'session'; });
+  await vault.mutate(data => { data.referenceMode = 'session'; });
   const first = JSON.parse(await readFile(vault.file, 'utf8'));
-  await vault.mutate(data => { data.mode = 'yolo'; });
+  await vault.mutate(data => { data.referenceMode = 'yolo'; });
   const second = JSON.parse(await readFile(vault.file, 'utf8'));
   assert.notEqual(first.iv, second.iv);
   vault.lock(); await vault.unlock(master);
-  assert.equal((await vault.read()).mode, 'yolo');
+  assert.equal((await vault.read()).referenceMode, 'yolo');
 });
 
 test('two writers merge fresh data; lock blocks writes; permissions and symlinks refused', async t => {
   const vault = await fixture(t);
   await vault.unlock(master);
-  await vault.save('https://example.com', 'first', 'secret');
+  await vault.saveCredentials([{ name: 'first', value: 'secret' }]);
   const other = new Vault(vault.dir); await other.unlock(master);
-  await other.save('https://example.org', 'second', 'secret');
-  await vault.save('https://example.net', 'third', 'secret');
-  assert.equal((await vault.read()).accounts.length, 3);
+  await other.saveCredentials([{ name: 'second', value: 'secret' }]);
+  await vault.saveCredentials([{ name: 'third', value: 'secret' }]);
+  assert.equal((await vault.read()).credentials.length, 3);
   const lock = join(vault.dir, 'write.lock'); await mkdir(lock);
-  await assert.rejects(vault.save('https://example.com', 'fourth', 'secret'), /busy/);
+  await assert.rejects(vault.saveCredentials([{ name: 'fourth', value: 'secret' }]), /busy/);
   await rm(lock, { recursive: true });
   if (windows) {
     await grantEveryone(vault.file);
@@ -147,40 +170,8 @@ test('a disappeared vault is not silently recreated; a new writer cannot overwri
   const vault = await fixture(t);
   const other = new Vault(vault.dir);
   await vault.unlock(master); await other.unlock(master);
-  await vault.save('https://example.com', 'first', 'secret');
-  await assert.rejects(other.save('https://example.org', 'second', 'secret'), /changed/);
+  await vault.saveCredentials([{ name: 'first', value: 'secret' }]);
+  await assert.rejects(other.saveCredentials([{ name: 'second', value: 'secret' }]), /changed/);
   await rm(vault.file);
-  await assert.rejects(vault.save('https://example.net', 'third', 'secret'), /disappeared/);
-});
-
-test('generic fields extend existing vaults; temporary fields are never persisted and reusable saves replace only exact matches', async t => {
-  const vault = await fixture(t);
-  const origin = 'https://example.com';
-  const field = { label: 'Account ID', selector: '#account', hidden: false, temporary: false, value: 'private-account' };
-  const temporary = { label: 'Verification code', selector: '#code', hidden: true, temporary: true, value: 'never-persist-code' };
-  assert.deepEqual(await vault.saveFields(origin, [temporary]), []);
-  await vault.unlock(master);
-  await vault.save(origin, 'legacy-user', 'legacy-password');
-  const [id] = await vault.saveFields(origin, [field, temporary]);
-  let data = await vault.read();
-  assert.equal(data.accounts.length, 1); assert.equal(data.fields.length, 1);
-  assert.equal(data.fields[0].value, field.value);
-  assert.ok(!JSON.stringify(data).includes(temporary.value));
-  await vault.saveFields(origin, [{ ...field, value: 'updated-account' }]);
-  data = await vault.read(); assert.equal(data.fields.length, 1); assert.equal(data.fields[0].id, id);
-  await vault.saveFields('https://other.example', [field]);
-  assert.equal((await vault.read()).fields.length, 2);
-  const encrypted = await readFile(vault.file, 'utf8');
-  for (const value of ['private-account', 'updated-account', 'Account ID', temporary.value]) assert.ok(!encrypted.includes(value));
-  vault.lock(); await vault.unlock(master);
-  assert.equal((await vault.read()).accounts[0].password, 'legacy-password');
-  assert.equal((await vault.read()).fields[0].value, 'updated-account');
-});
-
-test('exact HTTPS origin: reject paths, userinfo, HTTP, subdomain confusion and normalization', () => {
-  assert.equal(exactOrigin('https://example.com'), 'https://example.com');
-  assert.equal(exactOrigin('https://example.com:8443'), 'https://example.com:8443');
-  for (const value of ['http://example.com', 'https://example.com/', 'https://example.com/login',
-    'https://user:pass@example.com', 'https://EXAMPLE.com', 'https://example.com:443', 'javascript:alert(1)'])
-    assert.throws(() => exactOrigin(value));
+  await assert.rejects(vault.saveCredentials([{ name: 'third', value: 'secret' }]), /disappeared/);
 });

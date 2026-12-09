@@ -4,20 +4,13 @@ import { join } from 'node:path';
 import { randomBytes, randomUUID, scrypt, createCipheriv, createDecipheriv } from 'node:crypto';
 import { promisify } from 'node:util';
 
-import { validateFields, fieldKey } from './fields.ts';
 import { windowsPrivate } from './permissions.ts';
+import { referenceFor } from './references.ts';
 
 const derive = promisify(scrypt);
 const AAD = Buffer.from('pi-private-credentials:v1:scrypt-32768-8-1');
 const LIMIT = 8 * 1024 * 1024;
 export const MODES = ['ask', 'session', 'yolo'];
-
-export function exactOrigin(value) {
-  const url = new URL(value);
-  if (url.protocol !== 'https:' || url.username || url.password || url.origin !== value)
-    throw new Error('Use an exact HTTPS origin, such as https://example.com (no path).');
-  return url.origin;
-}
 
 async function privateDirectory(dir) {
   const created = await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -69,27 +62,17 @@ function envelope(text) {
 }
 
 function validate(data) {
-  if (!MODES.includes(data.mode) || !Array.isArray(data.accounts) || data.accounts.length > 1000)
-    throw new Error('Invalid vault data.');
-  const ids = new Set();
-  for (const account of data.accounts) {
-    exactOrigin(account.origin);
-    if (typeof account.id !== 'string' || ids.has(account.id) || typeof account.username !== 'string' ||
-        typeof account.password !== 'string' || !account.password || account.password.length > 65536 ||
-        account.username.length > 65536) throw new Error('Invalid account data.');
-    ids.add(account.id);
-  }
-  if (data.fields !== undefined) {
-    if (!Array.isArray(data.fields) || data.fields.length > 1000) throw new Error('Invalid saved fields.');
-    const keys = new Set();
-    for (const field of data.fields) {
-      exactOrigin(field.origin);
-      validateFields([{ ...field, temporary: false }]);
-      const key = JSON.stringify([field.origin, fieldKey(field)]);
-      if (typeof field.id !== 'string' || ids.has(field.id) || keys.has(key) ||
-          typeof field.value !== 'string' || !field.value || field.value.length > 65536 || field.temporary !== undefined)
-        throw new Error('Invalid saved field data.');
-      ids.add(field.id); keys.add(key);
+  if (!data || typeof data !== 'object' || Array.isArray(data) ||
+      (data.referenceMode !== undefined && !MODES.includes(data.referenceMode))) throw new Error('Invalid vault data.');
+  // Preserve unknown authenticated properties when an existing vault is updated.
+  if (data.credentials !== undefined) {
+    if (!Array.isArray(data.credentials) || data.credentials.length > 1000) throw new Error('Invalid named credentials.');
+    const names = new Set();
+    for (const { name, value } of data.credentials) {
+      if (typeof name !== 'string' || names.has(name) || typeof value !== 'string' || !value || value.length > 65536)
+        throw new Error('Invalid named credential.');
+      referenceFor(name, false);
+      names.add(name);
     }
   }
   return data;
@@ -132,7 +115,7 @@ export class Vault {
     const text = await readPrivate(this.file);
     if (text === undefined) {
       if (this.persisted) throw new Error('Vault disappeared; refusing to recreate it.');
-      return { mode: 'ask', accounts: [] };
+      return { credentials: [] };
     }
     if (!envelope(text).salt.equals(this.salt)) throw new Error('Vault changed; lock and unlock again.');
     return decrypt(text, this.key);
@@ -177,35 +160,12 @@ export class Vault {
     }
   }
 
-  // One reusable value per exact origin/label/selector/visibility; saving explicitly replaces it.
-  async saveFields(origin, fields) {
-    exactOrigin(origin);
-    validateFields(fields);
-    const reusable = fields.filter(field => !field.temporary);
-    if (!reusable.length) return [];
-    const ids = [];
+  async saveCredentials(entries: { name: string; value: string }[]) {
+    if (!entries.length) return;
     await this.mutate(data => {
-      data.fields ??= [];
-      for (const field of reusable) {
-        const existing = data.fields.find(saved => saved.origin === origin && fieldKey(saved) === fieldKey(field));
-        if (existing) { existing.value = field.value; ids.push(existing.id); }
-        else {
-          const saved = { id: randomUUID(), origin, label: field.label, selector: field.selector, hidden: field.hidden, value: field.value };
-          data.fields.push(saved); ids.push(saved.id);
-        }
-      }
+      const entriesByName = new Map<string, { name: string; value: string }>((data.credentials ?? []).map(entry => [entry.name, entry]));
+      for (const { name, value } of entries) entriesByName.set(name, { name, value });
+      data.credentials = [...entriesByName.values()];
     });
-    return ids;
-  }
-
-  async save(origin, username, password) {
-    exactOrigin(origin);
-    let id = randomUUID();
-    await this.mutate(data => {
-      const existing = data.accounts.find(a => a.origin === origin && a.username === username);
-      if (existing) { existing.password = password; id = existing.id; }
-      else data.accounts.push({ id, origin, username, password });
-    });
-    return id;
   }
 }

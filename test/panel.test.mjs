@@ -7,7 +7,7 @@ import { PrivateDialog, PrivateChoice, privatePrompt, privateSelect, privateConf
 const theme = new Theme({ accent: 39, text: 250, dim: 240, muted: 245, success: 34, warning: 214, error: 160, thinkingXhigh: 245 }, { selectedBg: 236 }, '256color');
 const tui = { terminal: { rows: 24 }, requestRender() {} };
 
-test('RPIV-style entry has accent rules, badge, tree context and field tabs; review never reveals values', () => {
+test('private entry has accent rules, badge, tree context and field tabs; review never reveals values', () => {
   let result;
   const dialog = new PrivateDialog(tui, theme, value => { result = value; }, 'https://example.com\nFill only; never submits.', [
     { label: 'Account', hidden: false, temporary: false }, { label: 'Code', hidden: true, temporary: true },

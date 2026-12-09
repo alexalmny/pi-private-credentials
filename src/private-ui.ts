@@ -63,8 +63,7 @@ export class MaskedInput {
 
 function panel(tui, theme, width, title, body, focusRow, hint, overlay = false, error = '', pinned = []) {
   const rows = Math.max(1, tui.terminal?.rows ?? 40);
-  const allocated = tui.terminal?.[Symbol.for('rpiv-ask-user-question:host-allocated-rows')];
-  const budget = overlay ? Math.max(1, Math.floor(rows * 0.9)) : allocated ? rows : Math.min(rows, Math.max(12, Math.floor(rows * 0.7)));
+  const budget = overlay ? Math.max(1, Math.floor(rows * 0.9)) : Math.min(rows, Math.max(12, Math.floor(rows * 0.7)));
   const border = new DynamicBorder(text => theme.fg('accent', text)).render(width);
   const context = title.split('\n').flatMap(line => wrapTextWithAnsi(line, Math.max(1, width - 4)));
   const header = [...border, ` ${theme.bg('selectedBg', theme.fg('text', ' Private credentials '))}`,
